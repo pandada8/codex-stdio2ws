@@ -53,47 +53,42 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
-    var socket_path: ?[]const u8 = null;
-    var print_version = false;
-    var arg_index: usize = 1;
-    while (arg_index < args.len) : (arg_index += 1) {
-        const arg = args[arg_index];
-        if (std.mem.eql(u8, arg, "--sock")) {
-            arg_index += 1;
-            if (arg_index >= args.len) fatal("--sock requires a path", .{});
-            socket_path = args[arg_index];
-        } else if (std.mem.startsWith(u8, arg, "--sock=")) {
-            socket_path = arg["--sock=".len..];
-        } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
-            print_version = true;
-        } else if (std.mem.eql(u8, arg, "app-server") or std.mem.eql(u8, arg, "--stdio")) {
-            // Tolerated so this binary can be dropped in as the provider
-            // command: Paseo appends `app-server` to whatever argv it is given,
-            // and the daemon already speaks the same protocol.
-        } else if (std.mem.eql(u8, arg, "--enable") or std.mem.eql(u8, arg, "--disable")) {
-            // Feature flags are fixed when the shared daemon starts, so a
-            // per-session `--enable goals` cannot be honoured here. Swallow the
-            // flag and its value rather than failing the launch.
-            arg_index += 1;
-            if (arg_index >= args.len) fatal("{s} requires a feature name", .{arg});
-        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            printUsage();
-            return;
-        } else {
-            fatal("unknown argument: {s}", .{arg});
+    var options: Options = .{ .debug = debugEnabled(init.environ_map) };
+    switch (parseArgs(args, &options)) {
+        .ok => {},
+        .missing_value => |flag| fatal("{s} requires a value", .{flag}),
+        .unknown_positional => |arg| unknownPositional(arg),
+    }
+
+    if (options.print_help) {
+        printUsage(io);
+        return;
+    }
+
+    // A version probe has to answer even when the socket path cannot be derived
+    // (a host that points CODEX_HOME at a home with no daemon in it), so only
+    // the bridging path treats an unresolvable path as fatal.
+    var socket_path: ?[]const u8 = options.socket_path;
+    if (socket_path == null) {
+        if (defaultSocketPath(arena, init.environ_map)) |derived| {
+            socket_path = derived;
+        } else |err| {
+            if (!options.print_version) fatal(
+                "cannot resolve the default app-server socket path ({s}); pass --sock",
+                .{@errorName(err)},
+            );
         }
     }
 
-    const path = socket_path orelse
-        defaultSocketPath(arena, init.environ_map) catch |err| fatal(
-        "cannot resolve the default app-server socket path ({s}); pass --sock",
-        .{@errorName(err)},
-    );
-
-    if (print_version) {
-        printDaemonVersion(io, init.gpa, path);
+    if (options.print_version) {
+        printDaemonVersion(io, init.gpa, socket_path orelse "", init.environ_map);
         return;
     }
+
+    reportDroppedOverrides(&options);
+
+    const path = socket_path orelse
+        fatal("cannot resolve the app-server socket path; pass --sock", .{});
 
     const address = std.Io.net.UnixAddress.init(path) catch |err| fatal(
         "invalid socket path {s}: {s}",
@@ -150,38 +145,276 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-fn printUsage() void {
-    // Help output goes to stderr so stdout stays a clean JSON-RPC channel.
-    std.debug.print(
-        \\codex-stdio2ws - bridge a shared codex app-server control socket to stdio
-        \\
-        \\Usage: codex-stdio2ws [--sock <path>]
-        \\
-        \\  --sock <path>  app-server control socket (default: $CODEX_HOME/app-server-control/app-server-control.sock)
-        \\  -v, --version  report the codex version served by the daemon
-        \\  -h, --help     show this help
-        \\
-        \\stdin/stdout carry newline-delimited JSON-RPC; the socket carries
-        \\WebSocket text frames. No permessage-deflate is negotiated.
-        \\
-        \\`app-server`, `--stdio`, `--enable <feature>` and `--disable <feature>`
-        \\are accepted and ignored so this binary can be used directly as a
-        \\provider command, which always receives `app-server` appended.
-        \\
-    , .{});
+/// Codex `app-server` flags that take no value. Hosts hand the provider binary
+/// their full launch arguments, so these have to parse even though the shared
+/// daemon already made every one of these choices.
+const ignored_switches = [_][]const u8{
+    "app-server", // every host appends the subcommand it is replacing
+    "--stdio",
+    "--strict-config",
+    "--oss",
+    "--startup-sign-out",
+    "--print-startup-config",
+    "--analytics-default-enabled",
+};
+
+/// Codex `app-server` flags that take a value, in `--flag value` and
+/// `--flag=value` form. `--sock` is ours and is handled first.
+const ignored_value_flags = [_][]const u8{
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "--profile",
+    "-p",
+    "--local-provider",
+    "--listen",
+    "--startup-client-info",
+    "--cloud-skills-snapshot",
+    "--code-mode-host",
+    "--ws-auth",
+    "--ws-token-file",
+    "--ws-token-sha256",
+    "--ws-shared-secret-file",
+    "--ws-issuer",
+    "--ws-audience",
+    "--ws-max-clock-skew-seconds",
+};
+
+/// Codex subcommands this bridge cannot stand in for: they are either a client
+/// of the daemon (`proxy`) or a different program (`exec`, `login`).
+const codex_subcommands = [_][]const u8{ "proxy", "daemon", "exec", "login", "mcp", "logout" };
+
+/// Config keys the daemon settles for itself, so dropping a host's override of
+/// them is not worth a warning.
+const silently_dropped_keys = [_][]const u8{
+    "thread_unload_delay_secs", // the daemon unloads unsubscribed threads on its own schedule
+};
+
+const Options = struct {
+    socket_path: ?[]const u8 = null,
+    print_version: bool = false,
+    print_help: bool = false,
+    /// Set from the environment before parsing; gates the per-flag chatter.
+    debug: bool = false,
+    /// Config keys the host asked for and this bridge cannot honour, named on
+    /// stderr. Entries point into `dropped_store` or into argv.
+    dropped_names: [max_reported_drops][]const u8 = undefined,
+    dropped_store: [max_reported_drops][drop_key_bytes]u8 = undefined,
+    dropped_count: usize = 0,
+    dropped_overflow: usize = 0,
+};
+
+/// Enough slots to name the config a host cares about without a heap; anything
+/// past them is still counted.
+const max_reported_drops = 8;
+const drop_key_bytes = 64;
+
+const ParseResult = union(enum) {
+    ok,
+    /// A flag that needs a value was last on the command line.
+    missing_value: []const u8,
+    /// A positional that is not a spelling of `app-server`: this binary cannot
+    /// stand in for that codex subcommand, so say so instead of bridging.
+    unknown_positional: []const u8,
+};
+
+fn parseArgs(args: []const []const u8, options: *Options) ParseResult {
+    var index: usize = 1; // args[0] is this program
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (std.mem.eql(u8, arg, "--sock")) {
+            index += 1;
+            if (index >= args.len) return .{ .missing_value = arg };
+            options.socket_path = args[index];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--sock=")) {
+            options.socket_path = arg["--sock=".len..];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
+            options.print_version = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            options.print_help = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) break; // end of options: this bridge has none
+        if (contains(&ignored_switches, arg)) continue;
+        if (valueFlag(arg)) |flag| {
+            if (inlineValue(arg)) |value| {
+                recordDroppedKey(options, flag, value);
+            } else {
+                index += 1;
+                if (index >= args.len) return .{ .missing_value = flag };
+                recordDroppedKey(options, flag, args[index]);
+            }
+            continue;
+        }
+        if (arg.len > 0 and arg[0] == '-') {
+            // A flag from a newer codex than this table. Failing the launch over
+            // an argument the daemon was going to ignore anyway is worse than a
+            // warning, so drop it and its value if it looks like it has one.
+            // Debug-only: a host passes the same argv every session.
+            if (options.debug) std.debug.print(
+                "codex-stdio2ws: ignoring unknown flag {s}\n",
+                .{arg},
+            );
+            if (inlineValue(arg) == null and index + 1 < args.len and args[index + 1][0] != '-') {
+                index += 1;
+            }
+            continue;
+        }
+        return .{ .unknown_positional = arg };
+    }
+    return .ok;
 }
+
+/// A positional the host meant as a codex subcommand. Refusing it beats
+/// bridging a session the host asked for a different program to serve.
+fn unknownPositional(arg: []const u8) noreturn {
+    if (contains(&codex_subcommands, arg)) fatal(
+        "the {s} subcommand needs the real codex binary; only the app-server protocol is bridged",
+        .{arg},
+    );
+    fatal("unknown argument: {s}", .{arg});
+}
+
+fn contains(comptime values: []const []const u8, value: []const u8) bool {
+    inline for (values) |candidate| {
+        if (std.mem.eql(u8, candidate, value)) return true;
+    }
+    return false;
+}
+
+/// The flag name of a known value-taking argument, in `--flag value` or
+/// `--flag=value` form.
+fn valueFlag(arg: []const u8) ?[]const u8 {
+    const equals = std.mem.indexOfScalar(u8, arg, '=') orelse
+        return if (contains(&ignored_value_flags, arg)) arg else null;
+    const name = arg[0..equals];
+    return if (contains(&ignored_value_flags, name)) name else null;
+}
+
+fn inlineValue(arg: []const u8) ?[]const u8 {
+    const equals = std.mem.indexOfScalar(u8, arg, '=') orelse return null;
+    return arg[equals + 1 ..];
+}
+
+/// Remember what was dropped. `-c dotted.key=value` names a config key, and
+/// `--enable/--disable name` names `features.<name>`. The other value flags pick
+/// a transport or an identity rather than daemon behaviour, so they are dropped
+/// without being reported.
+fn recordDroppedKey(options: *Options, flag: []const u8, value: []const u8) void {
+    var key: []const u8 = undefined;
+    if (std.mem.eql(u8, flag, "--enable") or std.mem.eql(u8, flag, "--disable")) {
+        if (options.dropped_count >= max_reported_drops) {
+            options.dropped_overflow += 1;
+            return;
+        }
+        const slot = &options.dropped_store[options.dropped_count];
+        key = std.fmt.bufPrint(slot, "features.{s}", .{value}) catch return;
+    } else if (std.mem.eql(u8, flag, "-c") or std.mem.eql(u8, flag, "--config")) {
+        key = if (std.mem.indexOfScalar(u8, value, '=')) |equals| value[0..equals] else value;
+        if (contains(&silently_dropped_keys, key)) return;
+        if (options.dropped_count >= max_reported_drops) {
+            options.dropped_overflow += 1;
+            return;
+        }
+    } else return;
+    options.dropped_names[options.dropped_count] = key;
+    options.dropped_count += 1;
+}
+
+/// The daemon fixes its configuration at its own start, so a per-session
+/// override cannot take effect. Silence here would read as "the flag worked".
+fn reportDroppedOverrides(options: *const Options) void {
+    if (options.dropped_count == 0 and options.dropped_overflow == 0) return;
+    std.debug.print("codex-stdio2ws: dropping config overrides:", .{});
+    for (options.dropped_names[0..options.dropped_count]) |key| {
+        std.debug.print(" {s},", .{key});
+    }
+    if (options.dropped_overflow > 0) std.debug.print(" +{d} more,", .{options.dropped_overflow});
+    std.debug.print(
+        "\n  the shared daemon fixes its configuration at start: start it with the\n" ++
+            "  same flags, or override per thread on `thread/start`.\n",
+        .{},
+    );
+}
+
+/// Help goes to stdout, the way codex spells it: a host that replaces its codex
+/// command runs `app-server --help`, reads that stream, and needs exit code 0.
+/// Nothing is bridged in this mode, so the JSON-RPC channel is not at stake.
+fn printUsage(io: Io) void {
+    printStdout(io, usage_text);
+}
+
+const usage_text =
+    \\codex-stdio2ws - bridge a shared codex app-server control socket to stdio
+    \\
+    \\Usage: codex-stdio2ws [--sock <path>]
+    \\
+    \\  --sock <path>  app-server control socket. Default: $CODEX_STDIO2WS_SOCK,
+    \\                 then $CODEX_HOME/app-server-control/app-server-control.sock,
+    \\                 then $HOME/.codex/app-server-control/app-server-control.sock
+    \\  -v, --version  report the codex version served by the daemon
+    \\  -h, --help     show this help
+    \\
+    \\stdin/stdout carry newline-delimited JSON-RPC; the socket carries WebSocket
+    \\text frames. No permessage-deflate is negotiated.
+    \\
+    \\The flags codex `app-server` takes (`app-server`, `--stdio`, `-c/--config`,
+    \\`--enable/--disable`, `--profile`, `--listen`, `--strict-config`, ...) are
+    \\parsed and dropped so this binary can stand in for `codex` as a provider
+    \\command. That configuration belongs to the daemon; dropped keys are named
+    \\on stderr.
+    \\ 
+;
 
 /// Prints the codex version behind the daemon, so version-gated features in the
 /// parent process keep working when this binary replaces the codex command.
-/// Falls back to version 0.0.0 when the daemon is unreachable.
-fn printDaemonVersion(io: Io, gpa: std.mem.Allocator, path: []const u8) void {
-    const fallback = "codex-cli 0.0.0 (codex-stdio2ws; daemon unreachable)";
+/// Hosts match exactly `codex-cli <x.y.z>` on stdout, so a daemon that cannot be
+/// reached falls back to $CODEX_STDIO2WS_VERSION and only then to 0.0.0.
+fn printDaemonVersion(
+    io: Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    environ: *std.process.Environ.Map,
+) void {
     var version_buffer: [32]u8 = undefined;
-    const version = daemonVersion(io, gpa, path, &version_buffer) catch {
-        std.debug.print("{s}\n", .{fallback});
+    if (daemonVersion(io, gpa, path, &version_buffer)) |version| {
+        printStdout(io, version);
         return;
-    };
-    std.debug.print("codex-cli {s}\n", .{version});
+    } else |_| {}
+    const pinned = std.mem.trim(u8, environ.get("CODEX_STDIO2WS_VERSION") orelse "", " \t\r\n");
+    if (pinned.len > 0) {
+        std.debug.print("codex-stdio2ws: no daemon at {s}, reporting $CODEX_STDIO2WS_VERSION\n", .{path});
+        printStdout(io, pinned);
+        return;
+    }
+    std.debug.print("codex-stdio2ws: no daemon at {s}\n", .{path});
+    printStdout(io, "0.0.0");
+}
+
+/// Writes one block to stdout. A bare version (`0.172.0`) is spelled the way
+/// codex spells its own answer, which is the form hosts match on.
+fn printStdout(io: Io, text: []const u8) void {
+    const prefix = "codex-cli ";
+    var line: [80]u8 = undefined;
+    var body = text;
+    if (std.mem.indexOfScalar(u8, text, '\n') == null) {
+        body = std.fmt.bufPrint(
+            &line,
+            "{s}{s}\n",
+            .{ if (std.mem.startsWith(u8, text, prefix)) "" else prefix, text },
+        ) catch text;
+    }
+    var buffer: [4096]u8 = undefined;
+    var writer = Io.File.stdout().writerStreaming(io, &buffer);
+    writer.interface.writeAll(body) catch return;
+    writer.interface.flush() catch {};
 }
 
 /// The returned slice points into `out`, not into the parsed response, which is
@@ -258,8 +491,14 @@ fn debugLog(context: *Context, comptime message: []const u8, args: anytype) void
     std.debug.print("codex-stdio2ws: " ++ message ++ "\n", args);
 }
 
+/// `$CODEX_STDIO2WS_SOCK` pins the socket independently of `CODEX_HOME`, which a
+/// host may point at a home of its own (T3 Code keeps a shadow home per account)
+/// while the daemon was started under a different one.
 fn defaultSocketPath(arena: std.mem.Allocator, environ: *std.process.Environ.Map) ![]const u8 {
     const relative = "app-server-control/app-server-control.sock";
+    if (environ.get("CODEX_STDIO2WS_SOCK")) |pinned| {
+        if (pinned.len > 0) return pinned;
+    }
     if (environ.get("CODEX_HOME")) |codex_home| {
         if (codex_home.len > 0) {
             return try std.fmt.allocPrint(arena, "{s}/{s}", .{ codex_home, relative });
@@ -502,6 +741,71 @@ fn writeFrame(writer: *Io.Writer, opcode: u8, payload: []const u8, mask: [4]u8) 
 
 fn oom() noreturn {
     fatal("out of memory", .{});
+}
+
+test "parseArgs absorbs the launch arguments T3 Code hands its codex" {
+    const argv = [_][]const u8{
+        "codex-stdio2ws",
+        "app-server",
+        "-c",
+        "thread_unload_delay_secs=0",
+        "-c",
+        "features.image_generation=true",
+        "--enable",
+        "goals",
+        "--listen",
+        "unix://",
+        "--strict-config",
+        "--oss",
+        "--profile",
+        "work",
+        "-p=local",
+        "--local-provider",
+        "ollama",
+        "--cloud-skills-snapshot",
+        "skills.json",
+        "--some-future-flag",
+        "value",
+        "--stdio",
+    };
+    var options: Options = .{};
+    try std.testing.expectEqual(.ok, parseArgs(&argv, &options));
+    try std.testing.expectEqualStrings("features.image_generation", options.dropped_names[0]);
+    try std.testing.expectEqualStrings("features.goals", options.dropped_names[1]);
+    // thread_unload_delay_secs is the daemon's own business, and transport and
+    // identity flags are not reported at all.
+    try std.testing.expectEqual(2, options.dropped_count);
+}
+
+test "parseArgs reads its own flags in every order" {
+    const sock = "/tmp/app-server-control.sock";
+    var options: Options = .{};
+    try std.testing.expectEqual(.ok, parseArgs(&.{ "x", "app-server", "--sock", sock }, &options));
+    try std.testing.expectEqualStrings(sock, options.socket_path.?);
+
+    options = .{};
+    try std.testing.expectEqual(.ok, parseArgs(&.{ "x", "--sock=" ++ sock, "-v" }, &options));
+    try std.testing.expectEqualStrings(sock, options.socket_path.?);
+    try std.testing.expect(options.print_version);
+}
+
+test "parseArgs rejects what this binary cannot stand in for" {
+    var options: Options = .{};
+    // A codex subcommand other than app-server needs the real codex binary.
+    try std.testing.expectEqual(
+        ParseResult{ .unknown_positional = "proxy" },
+        parseArgs(&.{ "x", "app-server", "proxy" }, &options),
+    );
+    options = .{};
+    try std.testing.expectEqual(
+        ParseResult{ .missing_value = "-c" },
+        parseArgs(&.{ "x", "-c" }, &options),
+    );
+    options = .{};
+    try std.testing.expectEqual(
+        ParseResult{ .unknown_positional = "proxy" },
+        parseArgs(&.{ "x", "app-server", "proxy" }, &options),
+    );
 }
 
 test "expectedAccept matches the RFC 6455 example" {

@@ -60,9 +60,12 @@ payloads are not worth pooling.
 codex-stdio2ws [--sock <path>]
 ```
 
-`--sock` defaults to `$CODEX_HOME/app-server-control/app-server-control.sock`,
-falling back to `$HOME/.codex/app-server-control/app-server-control.sock`.
-Start the daemon first if it is not running:
+`--sock` defaults to `$CODEX_STDIO2WS_SOCK`, then
+`$CODEX_HOME/app-server-control/app-server-control.sock`, then
+`$HOME/.codex/app-server-control/app-server-control.sock`. Pin the socket with
+`CODEX_STDIO2WS_SOCK` when the host rewrites `CODEX_HOME` (T3 Code does, with a
+shadow home per account) but the daemon lives somewhere else. Start the daemon
+first if it is not running:
 
 ```sh
 codex app-server daemon start
@@ -90,17 +93,84 @@ instead, without host code changes:
 ```
 
 Omit `--sock` to derive it from the child's `CODEX_HOME`. Hosts that append
-their own arguments are fine: `app-server`, `--stdio`, `--enable <feature>` and
-`--disable <feature>` are accepted and ignored, so
-`codex-stdio2ws --sock <path> app-server --enable goals` works. Feature flags
-are fixed when the shared daemon starts, so a per-session `--enable` cannot
-take effect here — check that the daemon already has the feature, or the host
-will advertise a capability the daemon will reject.
+their own arguments are fine: everything codex `app-server` accepts is parsed
+and dropped — `app-server`, `--stdio`, `-c/--config k=v`, `--enable/--disable
+<feature>`, `--profile/-p`, `--listen`, `--strict-config`, `--oss`,
+`--local-provider`, `--cloud-skills-snapshot`, `--startup-client-info`,
+`--code-mode-host`, `--ws-*` — so
+`codex-stdio2ws --sock <path> app-server --enable goals` works. Unknown flags
+from a newer codex are dropped too (`CODEX_STDIO2WS_DEBUG=1` logs them), because
+failing the launch over an argument the daemon would ignore is worse than a note
+on stderr. A *positional* other than `app-server` (`exec`, `proxy`, `login`) is
+still refused: this bridge cannot stand in for those.
 
-`--version` reports the codex version behind the daemon (read from the
-daemon's `initialize` response) so version-gated features in the host keep
-working. It prints `codex-cli 0.0.0 (codex-stdio2ws; daemon unreachable)` when the daemon is
-down, which reads as "too old" rather than crashing the probe.
+Those flags are fixed when the shared daemon starts, so a per-session `-c`
+cannot take effect here. Dropped config keys are named on stderr — except
+`thread_unload_delay_secs`, which the daemon settles on its own — because
+silence would read as "the flag worked":
+
+```sh
+$ codex-stdio2ws app-server -c features.image_generation=true
+codex-stdio2ws: dropping config overrides: features.image_generation,
+  the shared daemon fixes its configuration at start: start it with the
+  same flags, or override per thread on `thread/start`.
+```
+
+With a systemd-managed daemon, that means the unit's `ExecStart`, not the
+provider configuration:
+
+```ini
+ExecStart=/home/me/.local/bin/codex app-server --listen unix:// \
+  -c features.image_generation=true
+```
+
+```sh
+systemctl --user daemon-reload && systemctl --user restart codex-app-server.service
+```
+
+Restarting the daemon ends every attached session, so change it when nothing is
+running.
+
+`--version` reports the codex version behind the daemon (read from the daemon's
+`initialize` response) on stdout, in the exact `codex-cli <x.y.z>` form hosts
+match, so version-gated features in the host keep working. When the daemon is
+down it prints `$CODEX_STDIO2WS_VERSION` if set, else `codex-cli 0.0.0`, which
+reads as "too old" rather than crashing the probe. Set
+`CODEX_STDIO2WS_VERSION` when a host probes the version before it passes
+`--sock`, since the probe then inherits only the server environment:
+
+```sh
+CODEX_STDIO2WS_SOCK=/home/me/.codex-axonhub/app-server-control/app-server-control.sock
+CODEX_STDIO2WS_VERSION=0.172.0   # only needed if the socket cannot be found
+```
+
+### T3 Code
+
+T3 Code spawns `<binaryPath> app-server -c thread_unload_delay_secs=0 <launchArgs>`
+(`apps/server/src/provider/codexLaunchArgs.ts`), and its install probe runs
+`<binaryPath> --version` and `<binaryPath> app-server --help` with **no**
+launchArgs and the *server* environment, needing exit 0 plus
+`^codex-cli (\d+\.\d+\.\d+)$` on stdout. Both shapes work here, so:
+
+1. Put the socket pin in the T3 server's environment, not in launch arguments —
+   the probe never sees those:
+
+   ```sh
+   systemctl --user set-environment \
+     CODEX_STDIO2WS_SOCK=/home/me/.codex/app-server-control/app-server-control.sock
+   ```
+
+2. **Settings → Providers → Codex → Configure manually**: Binary path
+   `/usr/local/bin/codex-stdio2ws`, and leave CODEX_HOME empty unless the daemon
+   really runs under that home — T3 Code exports it into the child, which is how
+   the default socket path goes wrong.
+
+Launch arguments there (`-c features.image_generation=true`, `--profile work`)
+are accepted and dropped, so ask for them on the daemon instead. T3 Code also
+adds its own shadow-home `-c marketplaces.openai-bundled.source=...`; dropping it
+only costs plugin discovery, not the session.
+
+### Bridging semantics
 
 - One line in, one WebSocket text frame out, and the reverse. Blank lines are
   skipped. Frames larger than 64 MiB are refused instead of allocated.
@@ -123,7 +193,7 @@ down, which reads as "too old" rather than crashing the probe.
 - No permessage-deflate or subprotocol negotiation. Text and binary messages
   are reassembled from continuation frames; the 64 MiB limit applies to each
   frame, not the total reassembled message.
-- `--profile` is not a thing here and cannot be: profile selection is a
-  daemon-start input in Codex (`codex app-server` rejects `--profile`), not a
-  per-connection property. Per-thread `config` overrides on `thread/start`,
+- Per-connection configuration is not a thing here and cannot be: `-c`,
+  `--enable` and `--profile` are daemon-start inputs in Codex, not properties of
+  a WebSocket client. Per-thread `config` overrides on `thread/start`,
   `thread/resume` and `thread/fork` are the supported substitute.
